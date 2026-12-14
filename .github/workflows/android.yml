@@ -19,6 +19,10 @@ jobs:
           java-version: "17"
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          # The default also installs the legacy "tools" package, which the
+          # sdkmanager on current ubuntu-latest images no longer offers.
+          packages: platform-tools
       - name: Unit tests
         run: |
           chmod +x gradlew

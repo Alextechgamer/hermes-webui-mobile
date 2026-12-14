@@ -48,6 +48,8 @@ struct ChatMessage: Identifiable, Hashable {
     var tool: String = ""
     var preview: String = ""
     var running: Bool = false
+    /// `ChatKey.tag` of the chat a local STEER bubble belongs to; empty for server messages.
+    var owner: String = ""
 }
 
 struct SessionPayload: Codable {

@@ -132,6 +132,8 @@ data class ChatMsg(
     val tool: String = "",
     val preview: String = "",
     val running: Boolean = false,
+    /** [ChatKey.tag] of the chat a local STEER bubble belongs to; empty for server messages. */
+    val owner: String = "",
 )
 
 data class SavedPrompt(

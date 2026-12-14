@@ -31,6 +31,8 @@ final class AppStore: ObservableObject {
     private var lastChatTitle = "Hermes"
     @Published var error: String?
     @Published var busy = false
+    /// True while a Stop request is in flight or waiting for the server to end the run.
+    @Published var stopping = false
     @Published var ready = false
     @Published var bootstrapping = false
     @Published var needsLogin = false
@@ -120,9 +122,55 @@ final class AppStore: ObservableObject {
     private var audioPlayer: AVAudioPlayer?
     private var recorder: AVAudioRecorder?
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
-    private var outbound: [(String, [String])] = []
+    /// Turns queued while busy, each bound to the chat (server + session) it was queued in.
+    private var outbound = TurnQueue()
+    /// Pending uploads of chats that are not open right now.
+    private var attachStash = SessionBuckets<PendingAttach>()
+
+    private func chatKey(_ sid: String) -> ChatKey {
+        ChatKey(connection: client?.baseURL.absoluteString ?? "", sid: sid)
+    }
+
+    /// Drops loads, errors and stream callbacks that belong to a chat that is no longer open.
+    private var gate = ChatGate()
+
+    /// Change the open chat. Pending uploads stay with the chat they were uploaded to
+    /// (they live in that session's workspace). When a session is created for a chat
+    /// that had no id yet (`created`), work queued for the id-less chat moves to it.
+    private func switchSid(_ newSid: String, created: Bool = false) {
+        guard newSid != currentSid else { return }
+        let oldKey = chatKey(currentSid)
+        if !currentSid.isEmpty {
+            attachStash.put(oldKey, pendingAttach)
+            pendingAttach = []
+        } else if created && !newSid.isEmpty {
+            let newKey = chatKey(newSid)
+            outbound.rebind(from: oldKey, to: newKey)
+            for i in messages.indices where messages[i].owner == oldKey.tag {
+                messages[i].owner = newKey.tag
+            }
+        }
+        currentSid = newSid
+        gate.open(chatKey(newSid))
+        if !newSid.isEmpty { pendingAttach += attachStash.take(chatKey(newSid)) }
+    }
+
+    /// Start the next queued turn for the open chat, if it is idle. Other chats' items stay queued.
+    private func drainQueue() {
+        guard !busy, !currentSid.isEmpty, client != nil else { return }
+        guard let next = outbound.takeNext(chatKey(currentSid)) else { return }
+        busy = true // claim the turn so a second settle/apply cannot start another
+        Task { await startTurn(next.text, next.files, queued: next) }
+    }
 
     func attach(url: URL) {
+        if client != nil {
+            // Switching servers: the old server's stream and pending uploads must not
+            // leak into the new connection (they come back if the same server returns).
+            detachChatStream()
+            if !currentSid.isEmpty { attachStash.put(chatKey(currentSid), pendingAttach) }
+            pendingAttach = []
+        }
         let c = APIClient(baseURL: url)
         c.passwordProvider = { WebUIKeychain.read() ?? "" }
         c.onAuthLost = { [weak self] in
@@ -133,6 +181,8 @@ final class AppStore: ObservableObject {
             }
         }
         client = c
+        gate.open(chatKey(currentSid))
+        if !currentSid.isEmpty { pendingAttach = attachStash.take(chatKey(currentSid)) }
     }
 
     func bootstrap() async {
@@ -351,32 +401,48 @@ final class AppStore: ObservableObject {
         // active_stream_id when we come back.
         streamTask?.cancel()
         streamTask = nil
+        gate.endStream()
         streamId = ""
         afterSeq = 0
         busy = false
+        stopping = false
     }
 
     func openSid(_ id: String, keepPanel: Bool = false) async {
         guard let c = client else { return }
         if id != currentSid { detachChatStream() }
-        currentSid = id
+        switchSid(id)
         UserDefaults.standard.set(id, forKey: "lastSid")
         liveText = ""
         if !keepPanel { panel = .chat }
         listenForSession()
+        // Tag this open: if another chat is opened before the load returns, the late
+        // result (or error) is dropped instead of overwriting the newer chat.
+        let ticket = gate.beginLoad()
         do {
             let load = try await c.loadSession(id: id)
-            apply(load)
-            await refreshYolo()
-        } catch { self.error = error.localizedDescription }
+            if apply(load, ticket) { await refreshYolo() }
+        } catch {
+            if gate.isCurrent(ticket.token) { self.error = error.localizedDescription }
+        }
     }
 
     func loadFullHistory() async {
         guard let c = client, !currentSid.isEmpty else { return }
-        do { apply(try await c.loadSession(id: currentSid, full: true)) } catch { self.error = error.localizedDescription }
+        let target = currentSid
+        let ticket = gate.beginLoad()
+        do {
+            apply(try await c.loadSession(id: target, full: true), ticket)
+        } catch {
+            if gate.isCurrent(ticket.token) { self.error = error.localizedDescription }
+        }
     }
 
-    private func apply(_ load: SessionLoad) {
+    /// Applies `load` if `ticket` still matches the open chat and no newer load won; returns whether it did.
+    @discardableResult
+    private func apply(_ load: SessionLoad, _ ticket: LoadTicket) -> Bool {
+        guard gate.accept(ticket) else { return false }
+        let sid = ticket.token.key.sid
         if !load.title.isEmpty {
             title = load.title
             lastChatTitle = load.title
@@ -385,17 +451,27 @@ final class AppStore: ObservableObject {
         if !load.model.isEmpty { Task { await loadReasoning() } }
         truncated = load.truncated
         let incoming = load.messages.filter { ["user", "assistant", "tool", "thinking", "system"].contains($0.role) }
-        let steers = messages.filter { $0.role == "steer" }
-        messages = incoming + steers
+        // Local STEER bubbles stay in the chat they were typed in; queued items of this
+        // chat are shown again when coming back to it.
+        let key = chatKey(sid)
+        let steers = messages.filter { $0.role == "steer" && $0.owner == key.tag }
+        let queued = outbound.pending(key)
+            .filter { q in !steers.contains { $0.id == q.bubbleId } }
+            .map { ChatMessage(id: $0.bubbleId, role: "steer", content: $0.shown, owner: key.tag) }
+        messages = incoming + steers + queued
         todos = load.todos
         let liveId = load.activeStreamId
         if !liveId.isEmpty {
             if streamId != liveId || streamTask == nil {
-                Task { await attachStream(liveId, replay: streamId == liveId && afterSeq > 0) }
+                let token = ticket.token
+                Task { await attachStream(liveId, replay: streamId == liveId && afterSeq > 0, token: token) }
             }
         } else if busy && !userStopped {
             settleTurn()
+        } else {
+            drainQueue()
         }
+        return true
     }
 
     func send(_ text: String) async {
@@ -408,29 +484,49 @@ final class AppStore: ObservableObject {
         pendingAttach.removeAll()
         if trimmed.isEmpty && files.isEmpty { return }
         let shown = trimmed.isEmpty ? files.map { ($0 as NSString).lastPathComponent }.joined(separator: ", ") : trimmed
-        messages.append(ChatMessage(id: "u-\(Int(Date().timeIntervalSince1970 * 1000))", role: busy ? "steer" : "user", content: shown))
+        // Bind the steer/queued turn to the chat it was typed in, so it can never be
+        // sent into another chat that happens to be open when this one settles.
+        let key = chatKey(currentSid)
+        let bubbleId = "u-\(Int(Date().timeIntervalSince1970 * 1000))"
+        messages.append(ChatMessage(id: bubbleId, role: busy ? "steer" : "user", content: shown, owner: key.tag))
         let payload = trimmed.isEmpty ? "See attached files." : trimmed
         if busy {
-            if currentSid.isEmpty {
-                outbound.append((payload, files))
+            func queue(_ text: String, _ f: [String]) {
+                outbound.add(QueuedTurn(key: key, text: text, files: f, bubbleId: bubbleId, shown: shown))
+            }
+            if key.sid.isEmpty {
+                queue(payload, files)
                 return
             }
             if !trimmed.isEmpty {
-                let ok = await client?.steer(sessionId: currentSid, text: payload) ?? false
-                if !ok && files.isEmpty { outbound.append((payload, [])) }
-                else if !ok && !files.isEmpty { outbound.append((payload, files)) }
-                else if ok && !files.isEmpty { outbound.append(("See attached files.", files)) }
+                let ok = await client?.steer(sessionId: key.sid, text: payload) ?? false
+                if !ok { queue(payload, files) }
+                else if !files.isEmpty { queue("See attached files.", files) }
             } else if !files.isEmpty {
-                outbound.append((payload, files))
+                queue(payload, files)
             }
+            // The turn may have settled while the steer was in flight.
+            drainQueue()
             return
         }
         await startTurn(payload, files)
     }
 
-    private func startTurn(_ trimmed: String, _ attachments: [String]) async {
+    private func startTurn(_ trimmed: String, _ attachments: [String], queued: QueuedTurn? = nil) async {
         guard let c = client else { return }
-        if currentSid.isEmpty { await newChat() }
+        if let q = queued, q.key != chatKey(currentSid) {
+            // The chat changed before this queued turn could start: keep it for its own chat.
+            outbound.pushFront(q)
+            return
+        }
+        if currentSid.isEmpty {
+            guard let created = await newChat(), created == currentSid else {
+                if error == nil { error = "Message not sent: another chat was opened. Send it again there." }
+                return
+            }
+        }
+        let token = gate.token
+        let target = currentSid
         busy = true
         liveText = ""
         userStopped = false
@@ -440,22 +536,31 @@ final class AppStore: ObservableObject {
         holdBackground()
         do {
             let start = try await c.startChat(
-                sessionId: currentSid,
+                sessionId: target,
                 message: trimmed,
                 model: selectedModel.isEmpty ? nil : selectedModel,
                 attachments: attachments,
                 modelProvider: models.first(where: { $0.id == selectedModel })?.provider
             )
+            // The turn runs in its own chat; if another chat is open now, it is
+            // re-attached from active_stream_id when that chat is reopened.
+            guard gate.isCurrent(token) else { return }
             if let stream = start.stream_id, !stream.isEmpty {
-                await attachStream(stream, replay: false)
+                await attachStream(stream, replay: false, token: token)
             } else {
                 await recoverLive()
             }
         } catch {
             self.error = error.localizedDescription
-            busy = false
-            endBackground()
+            if gate.isCurrent(token) {
+                busy = false
+                endBackground()
+            }
         }
+    }
+
+    private func keepUpload(_ item: PendingAttach, for key: ChatKey) {
+        if key == chatKey(currentSid) { pendingAttach.append(item) } else { attachStash.add(key, item) }
     }
 
     func dropAttach(_ item: PendingAttach) {
@@ -465,6 +570,9 @@ final class AppStore: ObservableObject {
     func attachFiles(_ urls: [URL]) async {
         guard let c = client else { return }
         if !(await ensureSid()) { return }
+        // Uploads land in this chat's workspace: keep them with this chat even if
+        // another chat is opened while they are uploading.
+        let key = chatKey(currentSid)
         for url in urls {
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
@@ -473,8 +581,8 @@ final class AppStore: ObservableObject {
                 let dest = FileManager.default.temporaryDirectory.appendingPathComponent("up-\(UUID().uuidString)-\(name)")
                 try? FileManager.default.removeItem(at: dest)
                 try FileManager.default.copyItem(at: url, to: dest)
-                let uploaded = try await c.upload(sid: currentSid, fileURL: dest, filename: name, mime: mimeType(for: url))
-                pendingAttach.append(uploaded)
+                let uploaded = try await c.upload(sid: key.sid, fileURL: dest, filename: name, mime: mimeType(for: url))
+                keepUpload(uploaded, for: key)
             } catch {
                 self.error = error.localizedDescription
             }
@@ -484,53 +592,136 @@ final class AppStore: ObservableObject {
     func attachData(_ data: Data, name: String, mime: String) async {
         guard let c = client else { return }
         if !(await ensureSid()) { return }
+        let key = chatKey(currentSid)
         do {
             let dest = FileManager.default.temporaryDirectory.appendingPathComponent("up-\(UUID().uuidString)-\(name)")
             try data.write(to: dest)
-            let uploaded = try await c.upload(sid: currentSid, fileURL: dest, filename: name, mime: mime)
-            pendingAttach.append(uploaded)
+            let uploaded = try await c.upload(sid: key.sid, fileURL: dest, filename: name, mime: mime)
+            keepUpload(uploaded, for: key)
         } catch {
             self.error = error.localizedDescription
         }
     }
 
+    /// Stop the live run via `GET /api/chat/cancel?stream_id=`. The busy state is only
+    /// cleared once the server confirms the run is over (accepted cancel followed by the
+    /// terminal `cancel` event or an inactive stream, or `cancelled:false`). On failure
+    /// the turn stays busy, the error is shown, and Stop can be tapped again.
     func stop() async {
-        guard let c = client else { return }
+        guard let c = client, !stopping else { return }
+        stopping = true
+        error = nil
+        let sidAtTap = currentSid
+        let tokenAtTap = gate.token
+        var id = streamId
+        if id.isEmpty && !sidAtTap.isEmpty {
+            do {
+                id = try await c.activeStreamId(sid: sidAtTap)
+            } catch {
+                stopping = false
+                self.error = "Stop failed: \(error.localizedDescription). Tap Stop to retry."
+                return
+            }
+        }
+        // Chat switched meanwhile: nothing to stop here any more.
+        guard gate.isCurrent(tokenAtTap) else { stopping = false; return }
+        if id.isEmpty {
+            // Nothing is running server-side for this chat; just end the local turn.
+            finishStopped()
+            return
+        }
+        let outcome = await c.cancelChat(streamId: id)
+        guard gate.isCurrent(tokenAtTap) else {
+            stopping = false
+            if case .failed(let message) = outcome { error = message }
+            return
+        }
+        switch outcome {
+        case .accepted:
+            // Keep the stream open so the server's terminal `cancel` event settles the
+            // turn; confirmStopped() covers a stream that is not attached.
+            userStopped = true
+            Task { await confirmStopped(id, token: tokenAtTap) }
+        case .notActive:
+            finishStopped()
+        case .failed(let message):
+            stopping = false
+            error = message
+        }
+    }
+
+    private func finishStopped() {
         userStopped = true
         streamTask?.cancel()
-        await c.cancelChat(sessionId: currentSid)
+        streamTask = nil
+        gate.endStream()
         settleTurn()
     }
 
-    private func attachStream(_ id: String, replay: Bool) async {
-        guard let c = client, !id.isEmpty else { return }
+    private func confirmStopped(_ id: String, token: ChatToken) async {
+        // `stopping` is cleared by settleTurn() (terminal event) and by switching chats,
+        // so it alone says whether this stop is still waiting. The stream may not be
+        // attached (id came from active_stream_id), so don't require streamId == id.
+        for _ in 0..<15 {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard gate.isCurrent(token), stopping else { return }
+            let active = await client?.streamStatus(id: id) ?? false
+            guard gate.isCurrent(token), stopping else { return }
+            if !active {
+                finishStopped()
+                return
+            }
+        }
+        guard gate.isCurrent(token), stopping else { return }
+        stopping = false
+        userStopped = false
+        error = "Stop was accepted but the run is still active. Tap Stop to retry."
+    }
+
+    /// Attach the chat SSE stream `id` for the chat identified by `token`. Every event and
+    /// the completion carry that token plus a per-attach stream number, so callbacks from a
+    /// replaced or detached stream (or from a chat that is no longer open) are ignored.
+    private func attachStream(_ id: String, replay: Bool, token: ChatToken? = nil) async {
+        let token = token ?? gate.token
+        guard let c = client, !id.isEmpty, gate.isCurrent(token) else { return }
         streamId = id
         UserDefaults.standard.set(id, forKey: "lastStreamId")
         busy = true
         holdBackground()
         streamTask?.cancel()
+        let s = gate.beginStream()
         streamTask = Task { [weak self] in
             guard let self else { return }
             let ok = await c.streamTokens(id: id, replay: replay, afterSeq: self.afterSeq, afterEventId: self.afterEventId) { ev, data, eid in
-                Task { @MainActor in self.handleSSE(event: ev, data: data, eventId: eid) }
+                Task { @MainActor in
+                    // Late events from a detached/replaced stream or a chat that is no
+                    // longer open must not paint into the current chat.
+                    guard self.gate.isStreamCurrent(token, s) else { return }
+                    self.handleSSE(event: ev, data: data, eventId: eid)
+                }
             }
             await MainActor.run {
+                guard self.gate.isStreamCurrent(token, s) else { return }
                 if self.userStopped {
-                    self.settleTurn()
+                    // Settle once: the terminal `cancel`/`done` event may already have
+                    // settled this stream (settleTurn clears streamId), and a second
+                    // settle would start a queued turn twice.
+                    if self.streamId == id { self.settleTurn() }
                 } else {
-                    Task { await self.reconnectOrRecover(id) }
+                    Task { await self.reconnectOrRecover(id, token: token, stream: s) }
                 }
             }
             _ = ok
         }
     }
 
-    private func reconnectOrRecover(_ id: String) async {
+    private func reconnectOrRecover(_ id: String, token: ChatToken, stream s: Int) async {
         try? await Task.sleep(nanoseconds: 800_000_000)
-        guard !userStopped else { return }
+        guard !userStopped, gate.isStreamCurrent(token, s) else { return }
         let still = await client?.streamStatus(id: id) ?? false
+        guard gate.isStreamCurrent(token, s) else { return }
         if still {
-            await attachStream(id, replay: true)
+            await attachStream(id, replay: true, token: token)
         } else {
             await recoverLive()
         }
@@ -539,14 +730,20 @@ final class AppStore: ObservableObject {
     func recoverLive() async {
         let id = currentSid.isEmpty ? (UserDefaults.standard.string(forKey: "lastSid") ?? "") : currentSid
         guard !id.isEmpty, let c = client else { return }
+        let ticket = gate.beginLoad()
         do {
             let load = try await c.loadSession(id: id)
+            guard gate.isCurrent(ticket.token) else { return }
             if currentSid.isEmpty {
-                currentSid = id
+                switchSid(id)
                 listenForSession()
+                apply(load, gate.beginLoad())
+            } else {
+                apply(load, ticket)
             }
-            apply(load)
-        } catch { self.error = error.localizedDescription }
+        } catch {
+            if gate.isCurrent(ticket.token) { self.error = error.localizedDescription }
+        }
     }
 
     func onForeground() {
@@ -568,14 +765,12 @@ final class AppStore: ObservableObject {
             messages[i].running = false
         }
         busy = false
+        stopping = false
         streamId = ""
         UserDefaults.standard.set("", forKey: "lastStreamId")
         endBackground()
         Task { await loadSessions() }
-        if !outbound.isEmpty {
-            let next = outbound.removeFirst()
-            Task { await startTurn(next.0, next.1) }
-        }
+        drainQueue()
     }
 
     private func handleSSE(event: String, data: String, eventId: String) {
@@ -619,7 +814,8 @@ final class AppStore: ObservableObject {
             } else {
                 messages.append(ChatMessage(id: "t-\(Int(Date().timeIntervalSince1970 * 1000))", role: "tool", content: preview, tool: name, preview: preview, running: !done))
             }
-        } else if ev == "done" || ev.contains("complete") {
+        } else if ev == "done" || ev.contains("complete") || ev == "cancel" {
+            // `cancel` is the server's terminal event after /api/chat/cancel.
             settleTurn()
         } else if ev == "error" {
             error = (obj["error"] as? String) ?? (obj["message"] as? String)
@@ -627,11 +823,20 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func newChat() async {
-        guard let c = client else { return }
+    /// Creates and opens a new chat; returns its session id, or nil if it failed or another
+    /// chat was opened while the session was being created (that chat stays open).
+    @discardableResult
+    func newChat() async -> String? {
+        guard let c = client else { return nil }
+        let token = gate.token
         do {
             detachChatStream()
-            currentSid = try await c.newSession()
+            let created = try await c.newSession()
+            guard gate.isCurrent(token) else {
+                await loadSessions()
+                return nil
+            }
+            switchSid(created, created: true)
             UserDefaults.standard.set(currentSid, forKey: "lastSid")
             messages = []; liveText = ""; todos = []
             title = "New conversation"
@@ -640,7 +845,11 @@ final class AppStore: ObservableObject {
             panel = .chat
             listenForSession()
             await loadSessions()
-        } catch { self.error = error.localizedDescription }
+            return created
+        } catch {
+            if gate.isCurrent(token) { self.error = error.localizedDescription }
+            return nil
+        }
     }
 
     func deleteSession(_ id: String) async {
@@ -648,7 +857,7 @@ final class AppStore: ObservableObject {
         await c.deleteSession(id: id)
         if currentSid == id {
             detachChatStream()
-            currentSid = ""; messages = []; liveText = ""; title = "Hermes"
+            switchSid(""); messages = []; liveText = ""; title = "Hermes"
             lastChatTitle = "Hermes"
             UserDefaults.standard.set("", forKey: "lastSid")
         }
@@ -779,11 +988,15 @@ final class AppStore: ObservableObject {
     func ensureSid() async -> Bool {
         if !currentSid.isEmpty { return true }
         guard let c = client else { return false }
+        let token = gate.token
         do {
-            currentSid = try await c.newSession()
+            let created = try await c.newSession()
+            // Another chat was opened while the session was being created: leave it open.
+            guard gate.isCurrent(token) else { return false }
+            switchSid(created, created: true)
             return !currentSid.isEmpty
         } catch {
-            self.error = error.localizedDescription
+            if gate.isCurrent(token) { self.error = error.localizedDescription }
             return false
         }
     }
@@ -1352,17 +1565,21 @@ final class AppStore: ObservableObject {
                 if self.panel == .insights { await self.loadPanel() }
                 if self.panel == .console { await self.loadConsole() }
                 guard !self.currentSid.isEmpty else { continue }
-                let a = await c.approval(sid: self.currentSid)
-                let q = await c.clarify(sid: self.currentSid)
-                let st = await c.sessionStatus(sid: self.currentSid)
+                // Everything below is for this chat; drop it if another chat opens meanwhile.
+                let target = self.currentSid
+                let token = self.gate.token
+                let a = await c.approval(sid: target)
+                let q = await c.clarify(sid: target)
+                let st = await c.sessionStatus(sid: target)
+                guard self.gate.isCurrent(token) else { continue }
                 await MainActor.run {
                     self.approval = a
                     self.clarify = q
                 }
                 if !st.0.isEmpty && (self.streamId != st.0 || self.streamTask == nil) && !self.userStopped {
-                    await self.attachStream(st.0, replay: self.streamId == st.0)
+                    await self.attachStream(st.0, replay: self.streamId == st.0, token: token)
                 }
-                if st.1 > self.messages.count && !self.busy {
+                if st.1 > self.messages.count && !self.busy && self.gate.isCurrent(token) {
                     await self.recoverLive()
                 }
             }
@@ -1376,18 +1593,21 @@ final class AppStore: ObservableObject {
         guard let c = client, !currentSid.isEmpty else { return }
         sessionTask?.cancel()
         let sid = currentSid
+        // Callbacks from a listener of a chat that is no longer open (or a cancelled one)
+        // must neither paint nor attach streams.
+        let token = gate.token
         sessionTask = Task { [weak self] in
             while !Task.isCancelled {
                 await c.streamSession(sid: sid, knownCount: self?.messages.count ?? 0) { ev, data in
                     Task { @MainActor in
-                        guard let self else { return }
+                        guard let self, self.gate.isCurrent(token) else { return }
                         self.sessionStreamBackoff = 1_500_000_000
                         let e = ev.lowercased()
                         let obj = (data.data(using: .utf8)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
                         if e == "server_turn_started" {
                             let id = (obj["stream_id"] as? String) ?? (obj["streamId"] as? String) ?? ""
                             if !id.isEmpty && !self.userStopped {
-                                await self.attachStream(id, replay: self.streamId == id)
+                                await self.attachStream(id, replay: self.streamId == id, token: token)
                             }
                         } else if e == "session_updated" || e.contains("complete") {
                             await self.recoverLive()
