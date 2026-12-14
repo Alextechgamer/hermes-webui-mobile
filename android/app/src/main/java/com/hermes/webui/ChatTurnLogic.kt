@@ -31,3 +31,60 @@ fun cancelOutcome(httpCode: Int, cancelled: Boolean?, error: String?): CancelOut
         )
     }
 }
+
+/** A chat on a specific server. Queued turns and pending uploads only ever run where they were made. */
+data class ChatKey(val connection: String, val sid: String) {
+    /** Stable string form, stored on steer bubbles so they stay in their own chat. */
+    val tag: String get() = "$connection\n$sid"
+}
+
+/** A message queued while a turn was busy (failed steer, or attachments for the next turn). */
+data class QueuedTurn(
+    val key: ChatKey,
+    val text: String,
+    val files: List<String>,
+    /** Id of the STEER bubble that shows this item in its own chat. */
+    val bubbleId: String,
+    val shown: String,
+)
+
+/** FIFO of queued turns across chats; draining only ever takes items for the given chat. */
+class TurnQueue {
+    private val items = ArrayList<QueuedTurn>()
+
+    val size: Int get() = items.size
+
+    fun add(item: QueuedTurn) { items.add(item) }
+
+    /** Put an item back at the head (it was taken but could not start). */
+    fun pushFront(item: QueuedTurn) { items.add(0, item) }
+
+    /** Removes and returns the oldest item queued for [key], leaving other chats' items alone. */
+    fun takeNext(key: ChatKey): QueuedTurn? {
+        val i = items.indexOfFirst { it.key == key }
+        return if (i < 0) null else items.removeAt(i)
+    }
+
+    /** Items still waiting for [key], oldest first. */
+    fun pending(key: ChatKey): List<QueuedTurn> = items.filter { it.key == key }
+
+    /** Items queued before a session id existed belong to the session that was then created. */
+    fun rebind(from: ChatKey, to: ChatKey) {
+        for (i in items.indices) if (items[i].key == from) items[i] = items[i].copy(key = to)
+    }
+}
+
+/** Pending uploads parked per chat while another chat is open (the composer shows only the current chat's). */
+class SessionBuckets<T> {
+    private val map = LinkedHashMap<ChatKey, MutableList<T>>()
+
+    fun put(key: ChatKey, items: List<T>) {
+        if (items.isEmpty()) map.remove(key) else map[key] = items.toMutableList()
+    }
+
+    fun add(key: ChatKey, item: T) { map.getOrPut(key) { mutableListOf() }.add(item) }
+
+    fun take(key: ChatKey): List<T> = map.remove(key) ?: emptyList()
+
+    fun peek(key: ChatKey): List<T> = map[key]?.toList() ?: emptyList()
+}

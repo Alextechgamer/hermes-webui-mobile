@@ -122,9 +122,51 @@ final class AppStore: ObservableObject {
     private var audioPlayer: AVAudioPlayer?
     private var recorder: AVAudioRecorder?
     private var bgTask: UIBackgroundTaskIdentifier = .invalid
-    private var outbound: [(String, [String])] = []
+    /// Turns queued while busy, each bound to the chat (server + session) it was queued in.
+    private var outbound = TurnQueue()
+    /// Pending uploads of chats that are not open right now.
+    private var attachStash = SessionBuckets<PendingAttach>()
+
+    private func chatKey(_ sid: String) -> ChatKey {
+        ChatKey(connection: client?.baseURL.absoluteString ?? "", sid: sid)
+    }
+
+    /// Change the open chat. Pending uploads stay with the chat they were uploaded to
+    /// (they live in that session's workspace). When a session is created for a chat
+    /// that had no id yet (`created`), work queued for the id-less chat moves to it.
+    private func switchSid(_ newSid: String, created: Bool = false) {
+        guard newSid != currentSid else { return }
+        let oldKey = chatKey(currentSid)
+        if !currentSid.isEmpty {
+            attachStash.put(oldKey, pendingAttach)
+            pendingAttach = []
+        } else if created && !newSid.isEmpty {
+            let newKey = chatKey(newSid)
+            outbound.rebind(from: oldKey, to: newKey)
+            for i in messages.indices where messages[i].owner == oldKey.tag {
+                messages[i].owner = newKey.tag
+            }
+        }
+        currentSid = newSid
+        if !newSid.isEmpty { pendingAttach += attachStash.take(chatKey(newSid)) }
+    }
+
+    /// Start the next queued turn for the open chat, if it is idle. Other chats' items stay queued.
+    private func drainQueue() {
+        guard !busy, !currentSid.isEmpty, client != nil else { return }
+        guard let next = outbound.takeNext(chatKey(currentSid)) else { return }
+        busy = true // claim the turn so a second settle/apply cannot start another
+        Task { await startTurn(next.text, next.files, queued: next) }
+    }
 
     func attach(url: URL) {
+        if client != nil {
+            // Switching servers: the old server's stream and pending uploads must not
+            // leak into the new connection (they come back if the same server returns).
+            detachChatStream()
+            if !currentSid.isEmpty { attachStash.put(chatKey(currentSid), pendingAttach) }
+            pendingAttach = []
+        }
         let c = APIClient(baseURL: url)
         c.passwordProvider = { WebUIKeychain.read() ?? "" }
         c.onAuthLost = { [weak self] in
@@ -135,6 +177,7 @@ final class AppStore: ObservableObject {
             }
         }
         client = c
+        if !currentSid.isEmpty { pendingAttach = attachStash.take(chatKey(currentSid)) }
     }
 
     func bootstrap() async {
@@ -362,24 +405,25 @@ final class AppStore: ObservableObject {
     func openSid(_ id: String, keepPanel: Bool = false) async {
         guard let c = client else { return }
         if id != currentSid { detachChatStream() }
-        currentSid = id
+        switchSid(id)
         UserDefaults.standard.set(id, forKey: "lastSid")
         liveText = ""
         if !keepPanel { panel = .chat }
         listenForSession()
         do {
             let load = try await c.loadSession(id: id)
-            apply(load)
+            apply(load, sid: id)
             await refreshYolo()
         } catch { self.error = error.localizedDescription }
     }
 
     func loadFullHistory() async {
         guard let c = client, !currentSid.isEmpty else { return }
-        do { apply(try await c.loadSession(id: currentSid, full: true)) } catch { self.error = error.localizedDescription }
+        let target = currentSid
+        do { apply(try await c.loadSession(id: target, full: true), sid: target) } catch { self.error = error.localizedDescription }
     }
 
-    private func apply(_ load: SessionLoad) {
+    private func apply(_ load: SessionLoad, sid: String) {
         if !load.title.isEmpty {
             title = load.title
             lastChatTitle = load.title
@@ -388,8 +432,14 @@ final class AppStore: ObservableObject {
         if !load.model.isEmpty { Task { await loadReasoning() } }
         truncated = load.truncated
         let incoming = load.messages.filter { ["user", "assistant", "tool", "thinking", "system"].contains($0.role) }
-        let steers = messages.filter { $0.role == "steer" }
-        messages = incoming + steers
+        // Local STEER bubbles stay in the chat they were typed in; queued items of this
+        // chat are shown again when coming back to it.
+        let key = chatKey(sid)
+        let steers = messages.filter { $0.role == "steer" && $0.owner == key.tag }
+        let queued = outbound.pending(key)
+            .filter { q in !steers.contains { $0.id == q.bubbleId } }
+            .map { ChatMessage(id: $0.bubbleId, role: "steer", content: $0.shown, owner: key.tag) }
+        messages = incoming + steers + queued
         todos = load.todos
         let liveId = load.activeStreamId
         if !liveId.isEmpty {
@@ -398,6 +448,8 @@ final class AppStore: ObservableObject {
             }
         } else if busy && !userStopped {
             settleTurn()
+        } else {
+            drainQueue()
         }
     }
 
@@ -411,28 +463,41 @@ final class AppStore: ObservableObject {
         pendingAttach.removeAll()
         if trimmed.isEmpty && files.isEmpty { return }
         let shown = trimmed.isEmpty ? files.map { ($0 as NSString).lastPathComponent }.joined(separator: ", ") : trimmed
-        messages.append(ChatMessage(id: "u-\(Int(Date().timeIntervalSince1970 * 1000))", role: busy ? "steer" : "user", content: shown))
+        // Bind the steer/queued turn to the chat it was typed in, so it can never be
+        // sent into another chat that happens to be open when this one settles.
+        let key = chatKey(currentSid)
+        let bubbleId = "u-\(Int(Date().timeIntervalSince1970 * 1000))"
+        messages.append(ChatMessage(id: bubbleId, role: busy ? "steer" : "user", content: shown, owner: key.tag))
         let payload = trimmed.isEmpty ? "See attached files." : trimmed
         if busy {
-            if currentSid.isEmpty {
-                outbound.append((payload, files))
+            func queue(_ text: String, _ f: [String]) {
+                outbound.add(QueuedTurn(key: key, text: text, files: f, bubbleId: bubbleId, shown: shown))
+            }
+            if key.sid.isEmpty {
+                queue(payload, files)
                 return
             }
             if !trimmed.isEmpty {
-                let ok = await client?.steer(sessionId: currentSid, text: payload) ?? false
-                if !ok && files.isEmpty { outbound.append((payload, [])) }
-                else if !ok && !files.isEmpty { outbound.append((payload, files)) }
-                else if ok && !files.isEmpty { outbound.append(("See attached files.", files)) }
+                let ok = await client?.steer(sessionId: key.sid, text: payload) ?? false
+                if !ok { queue(payload, files) }
+                else if !files.isEmpty { queue("See attached files.", files) }
             } else if !files.isEmpty {
-                outbound.append((payload, files))
+                queue(payload, files)
             }
+            // The turn may have settled while the steer was in flight.
+            drainQueue()
             return
         }
         await startTurn(payload, files)
     }
 
-    private func startTurn(_ trimmed: String, _ attachments: [String]) async {
+    private func startTurn(_ trimmed: String, _ attachments: [String], queued: QueuedTurn? = nil) async {
         guard let c = client else { return }
+        if let q = queued, q.key != chatKey(currentSid) {
+            // The chat changed before this queued turn could start: keep it for its own chat.
+            outbound.pushFront(q)
+            return
+        }
         if currentSid.isEmpty { await newChat() }
         busy = true
         liveText = ""
@@ -461,6 +526,10 @@ final class AppStore: ObservableObject {
         }
     }
 
+    private func keepUpload(_ item: PendingAttach, for key: ChatKey) {
+        if key == chatKey(currentSid) { pendingAttach.append(item) } else { attachStash.add(key, item) }
+    }
+
     func dropAttach(_ item: PendingAttach) {
         pendingAttach.removeAll { $0.path == item.path }
     }
@@ -468,6 +537,9 @@ final class AppStore: ObservableObject {
     func attachFiles(_ urls: [URL]) async {
         guard let c = client else { return }
         if !(await ensureSid()) { return }
+        // Uploads land in this chat's workspace: keep them with this chat even if
+        // another chat is opened while they are uploading.
+        let key = chatKey(currentSid)
         for url in urls {
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
@@ -476,8 +548,8 @@ final class AppStore: ObservableObject {
                 let dest = FileManager.default.temporaryDirectory.appendingPathComponent("up-\(UUID().uuidString)-\(name)")
                 try? FileManager.default.removeItem(at: dest)
                 try FileManager.default.copyItem(at: url, to: dest)
-                let uploaded = try await c.upload(sid: currentSid, fileURL: dest, filename: name, mime: mimeType(for: url))
-                pendingAttach.append(uploaded)
+                let uploaded = try await c.upload(sid: key.sid, fileURL: dest, filename: name, mime: mimeType(for: url))
+                keepUpload(uploaded, for: key)
             } catch {
                 self.error = error.localizedDescription
             }
@@ -487,11 +559,12 @@ final class AppStore: ObservableObject {
     func attachData(_ data: Data, name: String, mime: String) async {
         guard let c = client else { return }
         if !(await ensureSid()) { return }
+        let key = chatKey(currentSid)
         do {
             let dest = FileManager.default.temporaryDirectory.appendingPathComponent("up-\(UUID().uuidString)-\(name)")
             try data.write(to: dest)
-            let uploaded = try await c.upload(sid: currentSid, fileURL: dest, filename: name, mime: mime)
-            pendingAttach.append(uploaded)
+            let uploaded = try await c.upload(sid: key.sid, fileURL: dest, filename: name, mime: mime)
+            keepUpload(uploaded, for: key)
         } catch {
             self.error = error.localizedDescription
         }
@@ -612,10 +685,10 @@ final class AppStore: ObservableObject {
         do {
             let load = try await c.loadSession(id: id)
             if currentSid.isEmpty {
-                currentSid = id
+                switchSid(id)
                 listenForSession()
             }
-            apply(load)
+            apply(load, sid: id)
         } catch { self.error = error.localizedDescription }
     }
 
@@ -643,10 +716,7 @@ final class AppStore: ObservableObject {
         UserDefaults.standard.set("", forKey: "lastStreamId")
         endBackground()
         Task { await loadSessions() }
-        if !outbound.isEmpty {
-            let next = outbound.removeFirst()
-            Task { await startTurn(next.0, next.1) }
-        }
+        drainQueue()
     }
 
     private func handleSSE(event: String, data: String, eventId: String) {
@@ -703,7 +773,8 @@ final class AppStore: ObservableObject {
         guard let c = client else { return }
         do {
             detachChatStream()
-            currentSid = try await c.newSession()
+            let created = try await c.newSession()
+            switchSid(created, created: true)
             UserDefaults.standard.set(currentSid, forKey: "lastSid")
             messages = []; liveText = ""; todos = []
             title = "New conversation"
@@ -720,7 +791,7 @@ final class AppStore: ObservableObject {
         await c.deleteSession(id: id)
         if currentSid == id {
             detachChatStream()
-            currentSid = ""; messages = []; liveText = ""; title = "Hermes"
+            switchSid(""); messages = []; liveText = ""; title = "Hermes"
             lastChatTitle = "Hermes"
             UserDefaults.standard.set("", forKey: "lastSid")
         }
@@ -852,7 +923,8 @@ final class AppStore: ObservableObject {
         if !currentSid.isEmpty { return true }
         guard let c = client else { return false }
         do {
-            currentSid = try await c.newSession()
+            let created = try await c.newSession()
+            switchSid(created, created: true)
             return !currentSid.isEmpty
         } catch {
             self.error = error.localizedDescription

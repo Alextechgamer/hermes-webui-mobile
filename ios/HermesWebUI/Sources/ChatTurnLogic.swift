@@ -28,3 +28,60 @@ func cancelOutcome(status: Int, cancelled: Bool?, error: String?) -> CancelOutco
     }
     return .failed("Stop failed (HTTP \(status)\(detail.isEmpty ? "" : ": \(detail)")). Tap Stop to retry.")
 }
+
+/// A chat on a specific server. Queued turns and pending uploads only ever run where they were made.
+struct ChatKey: Hashable {
+    var connection: String
+    var sid: String
+    /// Stable string form, stored on steer bubbles so they stay in their own chat.
+    var tag: String { connection + "\n" + sid }
+}
+
+/// A message queued while a turn was busy (failed steer, or attachments for the next turn).
+struct QueuedTurn: Equatable {
+    var key: ChatKey
+    var text: String
+    var files: [String]
+    /// Id of the STEER bubble that shows this item in its own chat.
+    var bubbleId: String
+    var shown: String
+}
+
+/// FIFO of queued turns across chats; draining only ever takes items for the given chat.
+struct TurnQueue {
+    private(set) var items: [QueuedTurn] = []
+
+    var count: Int { items.count }
+
+    mutating func add(_ item: QueuedTurn) { items.append(item) }
+
+    /// Put an item back at the head (it was taken but could not start).
+    mutating func pushFront(_ item: QueuedTurn) { items.insert(item, at: 0) }
+
+    /// Removes and returns the oldest item queued for `key`, leaving other chats' items alone.
+    mutating func takeNext(_ key: ChatKey) -> QueuedTurn? {
+        guard let i = items.firstIndex(where: { $0.key == key }) else { return nil }
+        return items.remove(at: i)
+    }
+
+    /// Items still waiting for `key`, oldest first.
+    func pending(_ key: ChatKey) -> [QueuedTurn] { items.filter { $0.key == key } }
+
+    /// Items queued before a session id existed belong to the session that was then created.
+    mutating func rebind(from: ChatKey, to: ChatKey) {
+        for i in items.indices where items[i].key == from { items[i].key = to }
+    }
+}
+
+/// Pending uploads parked per chat while another chat is open (the composer shows only the current chat's).
+struct SessionBuckets<T> {
+    private var map: [ChatKey: [T]] = [:]
+
+    mutating func put(_ key: ChatKey, _ items: [T]) { map[key] = items.isEmpty ? nil : items }
+
+    mutating func add(_ key: ChatKey, _ item: T) { map[key, default: []].append(item) }
+
+    mutating func take(_ key: ChatKey) -> [T] { map.removeValue(forKey: key) ?? [] }
+
+    func peek(_ key: ChatKey) -> [T] { map[key] ?? [] }
+}

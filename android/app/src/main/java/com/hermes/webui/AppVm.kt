@@ -19,7 +19,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import okhttp3.sse.EventSource
-import java.util.ArrayDeque
 
 class AppVm(app: Application) : AndroidViewModel(app) {
     val prefs = Prefs(app)
@@ -140,13 +139,56 @@ class AppVm(app: Application) : AndroidViewModel(app) {
     private var player: android.media.MediaPlayer? = null
     private var recorder: android.media.MediaRecorder? = null
     private var recFile: java.io.File? = null
-    private val outbound = ArrayDeque<Pair<String, List<String>>>()
+    /** Turns queued while busy, each bound to the chat (server + session) it was queued in. */
+    private val outbound = TurnQueue()
+    /** Pending uploads of chats that are not open right now. */
+    private val attachStash = SessionBuckets<PendingAttach>()
+
+    private fun chatKey(forSid: String = sid) = ChatKey(api?.hostRoot.orEmpty(), forSid)
+
+    /**
+     * Change the open chat. Pending uploads stay with the chat they were uploaded to
+     * (they live in that session's workspace). When a session is created for a chat
+     * that had no id yet ([created]), work queued for the id-less chat moves to it.
+     */
+    private fun switchSid(newSid: String, created: Boolean = false) {
+        if (newSid == sid) return
+        val oldKey = chatKey(sid)
+        if (sid.isNotBlank()) {
+            attachStash.put(oldKey, pendingAttach.toList())
+            pendingAttach.clear()
+        } else if (created && newSid.isNotBlank()) {
+            val newKey = chatKey(newSid)
+            outbound.rebind(oldKey, newKey)
+            for (i in bubbles.indices) {
+                if (bubbles[i].owner == oldKey.tag) bubbles[i] = bubbles[i].copy(owner = newKey.tag)
+            }
+        }
+        sid = newSid
+        if (newSid.isNotBlank()) pendingAttach.addAll(attachStash.take(chatKey(newSid)))
+    }
+
+    /** Start the next queued turn for the open chat, if it is idle. Other chats' items stay queued. */
+    private fun drainQueue() {
+        if (busy.value || sid.isBlank() || api == null) return
+        val next = outbound.takeNext(chatKey()) ?: return
+        busy.value = true // claim the turn so a second settle/apply cannot start another
+        startTurn(next.text, next.files, queued = next)
+    }
 
     fun reconnect() {
         val u = prefs.baseUrl
         configured.value = u.isNotBlank()
         if (u.isBlank()) return
+        if (api != null) {
+            // Switching servers: the old server's stream and pending uploads must not
+            // leak into the new connection (they come back if the same server returns).
+            detachChatStream()
+            if (sid.isNotBlank()) attachStash.put(chatKey(), pendingAttach.toList())
+            pendingAttach.clear()
+        }
         api = ApiClient(if (u.contains("://")) u else "http://$u", prefs)
+        if (sid.isNotBlank()) pendingAttach.addAll(attachStash.take(chatKey()))
         viewModelScope.launch { bootstrap() }
     }
 
@@ -425,7 +467,7 @@ class AppVm(app: Application) : AndroidViewModel(app) {
     fun open(id: String, keepPanel: Boolean = false) {
         val c = api ?: return
         if (id != sid) detachChatStream()
-        sid = id
+        switchSid(id)
         prefs.lastSid = id
         live.value = ""
         if (!keepPanel) panel.value = Panel.Chat
@@ -433,29 +475,38 @@ class AppVm(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val load = withContext(Dispatchers.IO) { c.loadSession(id) }
-                applyLoad(load)
+                applyLoad(load, id)
                 refreshYolo()
             } catch (e: Exception) { error.value = e.message }
         }
     }
 
-    private fun applyLoad(load: SessionLoad) {
+    private fun applyLoad(load: SessionLoad, forSid: String) {
         if (load.title.isNotBlank()) title.value = load.title
         if (load.model.isNotBlank() && selectedModel.value.isBlank()) selectedModel.value = load.model
         if (load.model.isNotBlank()) loadReasoning()
         truncated.value = load.truncated
-        val steers = bubbles.filter { it.role == "steer" }
+        // Local STEER bubbles stay in the chat they were typed in; queued items of this
+        // chat are shown again when coming back to it.
+        val key = chatKey(forSid)
+        val steers = bubbles.filter { it.role == "steer" && it.owner == key.tag }
+        val queued = outbound.pending(key)
+            .filter { q -> steers.none { it.id == q.bubbleId } }
+            .map { ChatMsg(it.bubbleId, "steer", it.shown, owner = key.tag) }
         bubbles.clear()
         load.messages.forEach { m ->
             if (m.role in setOf("user", "assistant", "tool", "thinking", "system")) bubbles.add(m)
         }
         bubbles.addAll(steers)
+        bubbles.addAll(queued)
         todos.clear(); todos.addAll(load.todos)
         val liveId = load.activeStreamId
         if (liveId.isNotBlank()) {
             if (streamId != liveId || es == null) attachStream(liveId, replay = streamId == liveId && afterSeq > 0)
         } else if (!userStopped && busy.value) {
             settleTurn()
+        } else {
+            drainQueue()
         }
     }
 
@@ -464,8 +515,9 @@ class AppVm(app: Application) : AndroidViewModel(app) {
         if (sid.isBlank()) return
         viewModelScope.launch {
             try {
-                val load = withContext(Dispatchers.IO) { c.loadSession(sid, full = true) }
-                applyLoad(load)
+                val target = sid
+                val load = withContext(Dispatchers.IO) { c.loadSession(target, full = true) }
+                applyLoad(load, target)
             } catch (e: Exception) { error.value = e.message }
         }
     }
@@ -475,7 +527,7 @@ class AppVm(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 detachChatStream()
-                sid = withContext(Dispatchers.IO) { c.newSession() }
+                switchSid(withContext(Dispatchers.IO) { c.newSession() }, created = true)
                 prefs.lastSid = sid
                 bubbles.clear(); live.value = ""; todos.clear()
                 title.value = "New conversation"
@@ -493,7 +545,7 @@ class AppVm(app: Application) : AndroidViewModel(app) {
             withContext(Dispatchers.IO) { runCatching { c.deleteSession(id) } }
             if (sid == id) {
                 detachChatStream()
-                sid = ""; bubbles.clear(); live.value = ""; title.value = "Hermes"
+                switchSid(""); bubbles.clear(); live.value = ""; title.value = "Hermes"
                 prefs.lastSid = ""
             }
             refreshSessions()
@@ -913,24 +965,30 @@ class AppVm(app: Application) : AndroidViewModel(app) {
         pendingAttach.clear()
         val shown = t.ifBlank { files.joinToString { it.substringAfterLast('/') } }
         if (busy.value) {
-            bubbles.add(ChatMsg("s-${System.currentTimeMillis()}", "steer", shown))
+            // Bind the steer/queued turn to the chat it was typed in, so it can never
+            // be sent into another chat that happens to be open when this one settles.
+            val key = chatKey()
+            val bubbleId = "s-${System.currentTimeMillis()}"
+            bubbles.add(ChatMsg(bubbleId, "steer", shown, owner = key.tag))
+            fun queue(text: String, f: List<String>) = outbound.add(QueuedTurn(key, text, f, bubbleId, shown))
             viewModelScope.launch {
                 val c = api ?: return@launch
-                if (sid.isBlank()) {
-                    outbound.addLast(t.ifBlank { "(attachments)" } to files)
+                if (key.sid.isBlank()) {
+                    queue(t.ifBlank { "(attachments)" }, files)
                     return@launch
                 }
                 val steerText = t.ifBlank { "See attached files." }
                 if (t.isNotEmpty()) {
-                    val ok = withContext(Dispatchers.IO) { runCatching { c.steer(sid, steerText) }.getOrDefault(false) }
+                    val ok = withContext(Dispatchers.IO) { runCatching { c.steer(key.sid, steerText) }.getOrDefault(false) }
                     when {
-                        !ok && files.isEmpty() -> outbound.addLast(steerText to emptyList())
-                        !ok && files.isNotEmpty() -> outbound.addLast(steerText to files)
-                        ok && files.isNotEmpty() -> outbound.addLast("See attached files." to files)
+                        !ok -> queue(steerText, files)
+                        files.isNotEmpty() -> queue("See attached files.", files)
                     }
                 } else if (files.isNotEmpty()) {
-                    outbound.addLast(steerText to files)
+                    queue(steerText, files)
                 }
+                // The turn may have settled while the steer was in flight.
+                drainQueue()
             }
             return
         }
@@ -938,11 +996,16 @@ class AppVm(app: Application) : AndroidViewModel(app) {
         startTurn(t.ifBlank { "See attached files." }, files)
     }
 
-    private fun startTurn(text: String, attachments: List<String>) {
+    private fun startTurn(text: String, attachments: List<String>, queued: QueuedTurn? = null) {
         val c = api ?: return
+        if (queued != null && queued.key != chatKey()) {
+            // The chat changed before this queued turn could start: keep it for its own chat.
+            outbound.pushFront(queued)
+            return
+        }
         viewModelScope.launch {
             if (sid.isBlank()) {
-                try { sid = withContext(Dispatchers.IO) { c.newSession() } }
+                try { switchSid(withContext(Dispatchers.IO) { c.newSession() }, created = true) }
                 catch (e: Exception) { error.value = e.message; return@launch }
             }
             busy.value = true
@@ -979,9 +1042,12 @@ class AppVm(app: Application) : AndroidViewModel(app) {
         val c = api ?: return
         viewModelScope.launch {
             if (sid.isBlank()) {
-                try { sid = withContext(Dispatchers.IO) { c.newSession() } }
+                try { switchSid(withContext(Dispatchers.IO) { c.newSession() }, created = true) }
                 catch (e: Exception) { error.value = e.message; return@launch }
             }
+            // Uploads land in this chat's workspace: keep them with this chat even if
+            // another chat is opened while they are uploading.
+            val key = chatKey()
             for (uri in uris) {
                 try {
                     val uploaded = withContext(Dispatchers.IO) {
@@ -991,9 +1057,9 @@ class AppVm(app: Application) : AndroidViewModel(app) {
                         ctx.contentResolver.openInputStream(uri)?.use { input ->
                             dest.outputStream().use { input.copyTo(it) }
                         } ?: throw RuntimeException("Could not read $name")
-                        c.upload(sid, dest, mime)
+                        c.upload(key.sid, dest, mime)
                     }
-                    pendingAttach.add(uploaded)
+                    if (key == chatKey()) pendingAttach.add(uploaded) else attachStash.add(key, uploaded)
                 } catch (e: Exception) {
                     error.value = e.message
                 }
@@ -1143,8 +1209,7 @@ class AppVm(app: Application) : AndroidViewModel(app) {
         prefs.lastStreamId = ""
         keepAlive(false)
         refreshSessions()
-        val next = outbound.pollFirst()
-        if (next != null) startTurn(next.first, next.second)
+        drainQueue()
     }
 
     fun cronAction(id: String, action: String) {
@@ -1503,8 +1568,9 @@ class AppVm(app: Application) : AndroidViewModel(app) {
                         attachStream(liveId, replay = streamId == liveId)
                     }
                     if (count > 0 && count > bubbles.size && !busy.value) {
-                        val load = withContext(Dispatchers.IO) { c.loadSession(sid) }
-                        applyLoad(load)
+                        val target = sid
+                        val load = withContext(Dispatchers.IO) { c.loadSession(target) }
+                        applyLoad(load, target)
                     }
                 }
             }
@@ -1526,10 +1592,10 @@ class AppVm(app: Application) : AndroidViewModel(app) {
             try {
                 val load = withContext(Dispatchers.IO) { c.loadSession(id) }
                 if (sid.isBlank()) {
-                    sid = id
+                    switchSid(id)
                     attachSessionStream()
                 }
-                applyLoad(load)
+                applyLoad(load, id)
             } catch (e: Exception) {
                 error.value = e.message
             }
@@ -1604,7 +1670,7 @@ class AppVm(app: Application) : AndroidViewModel(app) {
         if (sid.isNotBlank()) return true
         val c = api ?: return false
         return try {
-            sid = withContext(Dispatchers.IO) { c.newSession() }
+            switchSid(withContext(Dispatchers.IO) { c.newSession() }, created = true)
             sid.isNotBlank()
         } catch (e: Exception) {
             error.value = e.message

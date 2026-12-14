@@ -29,4 +29,70 @@ class ChatTurnLogicTest {
         assertTrue(cancelOutcome(0, cancelled = null, error = "timeout") is CancelOutcome.Failed)
         assertTrue(cancelOutcome(400, cancelled = null, error = "stream_id required") is CancelOutcome.Failed)
     }
+
+    // ---- R033: queued turns and pending uploads are bound to their chat ----
+
+    private val a = ChatKey("http://host:8787", "sid-a")
+    private val b = ChatKey("http://host:8787", "sid-b")
+    private fun turn(key: ChatKey, text: String, files: List<String> = emptyList()) =
+        QueuedTurn(key, text, files, "s-$text", text)
+
+    @Test
+    fun queueOnlyDrainsItemsOfTheOpenChat() {
+        val q = TurnQueue()
+        q.add(turn(a, "follow-up for A", listOf("/ws-a/photo.jpg")))
+        // Chat B settles first: nothing of A may run there.
+        assertEquals(null, q.takeNext(b))
+        assertEquals(1, q.size)
+        // Back in A: exactly one delivery.
+        val next = q.takeNext(a)
+        assertEquals("follow-up for A", next?.text)
+        assertEquals(listOf("/ws-a/photo.jpg"), next?.files)
+        assertEquals(null, q.takeNext(a))
+        assertEquals(0, q.size)
+    }
+
+    @Test
+    fun queueKeepsFifoPerChatAndLeavesOthersVisible() {
+        val q = TurnQueue()
+        q.add(turn(a, "a1")); q.add(turn(b, "b1")); q.add(turn(a, "a2"))
+        assertEquals(listOf("a1", "a2"), q.pending(a).map { it.text })
+        assertEquals("b1", q.takeNext(b)?.text)
+        assertEquals(listOf("a1", "a2"), q.pending(a).map { it.text })
+        val first = q.takeNext(a)!!
+        q.pushFront(first) // could not start: goes back to the head
+        assertEquals(listOf("a1", "a2"), q.pending(a).map { it.text })
+    }
+
+    @Test
+    fun sameSessionIdOnAnotherServerIsADifferentChat() {
+        val q = TurnQueue()
+        q.add(turn(a, "a1"))
+        assertEquals(null, q.takeNext(ChatKey("http://other:8787", a.sid)))
+        assertEquals(1, q.size)
+    }
+
+    @Test
+    fun itemsQueuedBeforeASessionExistedMoveToTheCreatedSession() {
+        val q = TurnQueue()
+        val blank = ChatKey(a.connection, "")
+        q.add(turn(blank, "early"))
+        q.add(turn(b, "b1"))
+        q.rebind(blank, a)
+        assertEquals("early", q.takeNext(a)?.text)
+        assertEquals("b1", q.takeNext(b)?.text)
+    }
+
+    @Test
+    fun pendingUploadsStayWithTheirChat() {
+        val stash = SessionBuckets<String>()
+        stash.put(a, listOf("/ws-a/one.png"))
+        stash.add(a, "/ws-a/two.png") // upload that finished after switching to B
+        assertEquals(emptyList<String>(), stash.take(b))
+        assertEquals(listOf("/ws-a/one.png", "/ws-a/two.png"), stash.peek(a))
+        assertEquals(listOf("/ws-a/one.png", "/ws-a/two.png"), stash.take(a))
+        assertEquals(emptyList<String>(), stash.take(a))
+        stash.put(b, emptyList())
+        assertEquals(emptyList<String>(), stash.peek(b))
+    }
 }
