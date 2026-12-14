@@ -566,8 +566,41 @@ final class APIClient {
         }
     }
 
-    func cancelChat(sessionId: String) async {
-        _ = try? await postJSON("/api/chat/cancel", body: ["session_id": sessionId])
+    /// Stop a live run. hermes-webui only exposes `GET /api/chat/cancel?stream_id=`
+    /// (there is no POST/session_id form), and answers with `{ok, cancelled, stream_id}`
+    /// or an error such as 502 `{ok:false, error:"Gateway stop failed"}`.
+    func cancelChat(streamId: String) async -> CancelOutcome {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        let path = "/api/chat/cancel?stream_id=\(streamId.addingPercentEncoding(withAllowedCharacters: allowed) ?? streamId)"
+        func parse(_ status: Int, _ data: Data) -> CancelOutcome {
+            let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+            var err = (o["error"] as? String) ?? (o["message"] as? String) ?? ""
+            if err.isEmpty, !(200..<300).contains(status) {
+                err = String((String(data: data, encoding: .utf8) ?? "").prefix(160))
+            }
+            return cancelOutcome(status: status, cancelled: o["cancelled"] as? Bool, error: err)
+        }
+        do {
+            let (data, resp) = try await session.data(for: request("GET", path))
+            guard let http = resp as? HTTPURLResponse else { return cancelOutcome(status: 0, cancelled: nil, error: nil) }
+            if http.statusCode == 401 {
+                // Re-auth through the shared path (it logs in again and retries once).
+                do {
+                    return parse(200, try await getData(path))
+                } catch {
+                    return cancelOutcome(status: 0, cancelled: nil, error: error.localizedDescription)
+                }
+            }
+            return parse(http.statusCode, data)
+        } catch {
+            return cancelOutcome(status: 0, cancelled: nil, error: error.localizedDescription)
+        }
+    }
+
+    /// `active_stream_id` for a session; throws on network/HTTP failure (unlike `sessionStatus`).
+    func activeStreamId(sid: String) async throws -> String {
+        let o = try await dict("/api/session/status?session_id=\(q(sid))")
+        return (o["active_stream_id"] as? String) ?? ""
     }
 
     func streamTokens(id: String, replay: Bool = false, afterSeq: Int64 = 0, afterEventId: String = "", onEvent: @escaping (String, String, String) -> Void) async -> Bool {

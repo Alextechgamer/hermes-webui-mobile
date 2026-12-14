@@ -28,8 +28,11 @@ Auth is cookie + CSRF. No bearer token.
 - `GET /api/session/status?session_id=` → `{active_stream_id, message_count, agent_running}`
 - `GET /api/session/stream?session_id=&known_count=` — live `server_turn_started` / `session_updated`
 - `GET /api/sessions/events` — sidebar `sessions_changed`
-- `POST /api/chat/cancel` `{session_id}` — **only** when the user taps Stop
-- Leaving the app must not POST cancel. Android holds a dataSync foreground service while a turn is live. iOS uses a background task + reconnect on resume.
+- `GET /api/chat/cancel?stream_id=` — **only** when the user taps Stop. Send the active stream id (from `/api/chat/start` or `active_stream_id`); there is no POST/`session_id` form.
+  - 200 `{ok:true, cancelled:true}` → keep the turn busy until the stream's terminal `cancel` event (or `/api/chat/stream/status` → inactive)
+  - 200 `{ok:true, cancelled:false}` → no active stream; settle locally
+  - non-2xx (e.g. 502 `{ok:false, error:"Gateway stop failed"}`) → the run may still be going: keep busy, show the error, let Stop be retried
+- Leaving the app must not call cancel. Android holds a dataSync foreground service while a turn is live. iOS uses a background task + reconnect on resume.
 - `POST /api/session/delete` `{session_id}`
 - `POST /api/session/update` `{session_id, model?}`
 - Never auto-send a test message.

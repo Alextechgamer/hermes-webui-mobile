@@ -224,7 +224,7 @@ struct RootView: View {
                         .foregroundColor(Palette.text)
                         .lineLimit(1)
                     if store.panel == .chat && store.busy {
-                        Text("Hermes is working…")
+                        Text(store.stopping ? "Stopping…" : "Hermes is working…")
                             .font(.system(size: 11))
                             .foregroundColor(Palette.accentText)
                     }

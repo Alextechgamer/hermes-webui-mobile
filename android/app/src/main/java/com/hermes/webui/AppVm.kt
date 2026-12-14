@@ -51,6 +51,8 @@ class AppVm(app: Application) : AndroidViewModel(app) {
     val bubbles = mutableStateListOf<ChatMsg>()
     val live = mutableStateOf("")
     val busy = mutableStateOf(false)
+    /** True while a Stop request is in flight or waiting for the server to end the run. */
+    val stopping = mutableStateOf(false)
     val title = mutableStateOf("Hermes")
     val truncated = mutableStateOf(false)
     val models = mutableStateListOf<ModelOption>()
@@ -416,6 +418,7 @@ class AppVm(app: Application) : AndroidViewModel(app) {
         afterSeq = 0
         afterEventId = ""
         busy.value = false
+        stopping.value = false
         keepAlive(false)
     }
 
@@ -1012,13 +1015,16 @@ class AppVm(app: Application) : AndroidViewModel(app) {
             afterSeq = afterSeq,
             afterEventId = afterEventId,
             onEvent = { ev, data, eid -> onSse(ev, data, eid) },
-            onClosed = { onChatStreamClosed() },
+            onClosed = { onChatStreamClosed(id) },
         )
     }
 
-    private fun onChatStreamClosed() {
+    private fun onChatStreamClosed(closedId: String) {
         if (userStopped) {
-            viewModelScope.launch(Dispatchers.Main) { settleTurn() }
+            // Settle once: the terminal `cancel`/`done` event may already have settled
+            // this stream (settleTurn clears streamId), and a second settle would
+            // start a queued turn twice.
+            viewModelScope.launch(Dispatchers.Main) { if (streamId == closedId) settleTurn() }
             return
         }
         reconnect?.cancel()
@@ -1039,14 +1045,90 @@ class AppVm(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * Stop the live run via `GET /api/chat/cancel?stream_id=`. The busy state is only
+     * cleared once the server confirms the run is over (accepted cancel followed by the
+     * terminal `cancel` event or an inactive stream, or `cancelled:false`). On failure
+     * the turn stays busy, the error is shown, and Stop can be tapped again.
+     */
     fun stop() {
         val c = api ?: return
+        if (stopping.value) return
+        stopping.value = true
+        error.value = null
+        val sidAtTap = sid
+        viewModelScope.launch {
+            var id = streamId
+            if (id.isBlank() && sidAtTap.isNotBlank()) {
+                id = try {
+                    withContext(Dispatchers.IO) { c.activeStreamId(sidAtTap) }
+                } catch (e: Exception) {
+                    if (sid == sidAtTap) stopping.value = false
+                    error.value = "Stop failed: ${e.message ?: "could not reach the server"}. Tap Stop to retry."
+                    return@launch
+                }
+            }
+            if (sid != sidAtTap) { stopping.value = false; return@launch }
+            if (id.isBlank()) {
+                // Nothing is running server-side for this chat; just end the local turn.
+                finishStopped()
+                return@launch
+            }
+            val outcome = try {
+                withContext(Dispatchers.IO) { c.cancelChat(id) }
+            } catch (_: AuthException) {
+                CancelOutcome.Failed("Stop failed: sign in again, then tap Stop to retry.")
+            }
+            if (sid != sidAtTap) {
+                stopping.value = false
+                if (outcome is CancelOutcome.Failed) error.value = outcome.message
+                return@launch
+            }
+            when (outcome) {
+                is CancelOutcome.Accepted -> {
+                    // Keep the stream open so the server's terminal `cancel` event settles
+                    // the turn; confirmStopped() covers a stream that is not attached.
+                    userStopped = true
+                    confirmStopped(id)
+                }
+                is CancelOutcome.NotActive -> finishStopped()
+                is CancelOutcome.Failed -> {
+                    stopping.value = false
+                    error.value = outcome.message
+                }
+            }
+        }
+    }
+
+    private fun finishStopped() {
         userStopped = true
         reconnect?.cancel()
         es?.cancel()
+        es = null
+        settleTurn()
+    }
+
+    private fun confirmStopped(id: String) {
+        val c = api ?: return
         viewModelScope.launch {
-            withContext(Dispatchers.IO) { c.cancelChat(sid) }
-            settleTurn()
+            // `stopping` is cleared by settleTurn() (terminal event) and by switching chats,
+            // so it alone says whether this stop is still waiting. The stream may not be
+            // attached (id came from active_stream_id), so don't require streamId == id.
+            repeat(15) {
+                delay(1000)
+                if (!stopping.value) return@launch
+                val active = withContext(Dispatchers.IO) { runCatching { c.streamStatus(id) }.getOrDefault(false) }
+                if (!stopping.value) return@launch
+                if (!active) {
+                    finishStopped()
+                    return@launch
+                }
+            }
+            if (stopping.value) {
+                stopping.value = false
+                userStopped = false
+                error.value = "Stop was accepted but the run is still active. Tap Stop to retry."
+            }
         }
     }
 
@@ -1056,6 +1138,7 @@ class AppVm(app: Application) : AndroidViewModel(app) {
             if (bubbles[i].running) bubbles[i] = bubbles[i].copy(running = false)
         }
         busy.value = false
+        stopping.value = false
         streamId = ""
         prefs.lastStreamId = ""
         keepAlive(false)
@@ -1845,7 +1928,8 @@ class AppVm(app: Application) : AndroidViewModel(app) {
                         bubbles.add(ChatMsg("t-${System.currentTimeMillis()}", "tool", preview, name, preview, running = !done))
                     }
                 }
-                e == "done" || e.contains("complete") -> {
+                e == "done" || e.contains("complete") || e == "cancel" -> {
+                    // `cancel` is the server's terminal event after /api/chat/cancel.
                     settleTurn()
                 }
                 e == "error" -> {

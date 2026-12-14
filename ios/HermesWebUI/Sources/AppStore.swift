@@ -31,6 +31,8 @@ final class AppStore: ObservableObject {
     private var lastChatTitle = "Hermes"
     @Published var error: String?
     @Published var busy = false
+    /// True while a Stop request is in flight or waiting for the server to end the run.
+    @Published var stopping = false
     @Published var ready = false
     @Published var bootstrapping = false
     @Published var needsLogin = false
@@ -354,6 +356,7 @@ final class AppStore: ObservableObject {
         streamId = ""
         afterSeq = 0
         busy = false
+        stopping = false
     }
 
     func openSid(_ id: String, keepPanel: Bool = false) async {
@@ -494,12 +497,76 @@ final class AppStore: ObservableObject {
         }
     }
 
+    /// Stop the live run via `GET /api/chat/cancel?stream_id=`. The busy state is only
+    /// cleared once the server confirms the run is over (accepted cancel followed by the
+    /// terminal `cancel` event or an inactive stream, or `cancelled:false`). On failure
+    /// the turn stays busy, the error is shown, and Stop can be tapped again.
     func stop() async {
-        guard let c = client else { return }
+        guard let c = client, !stopping else { return }
+        stopping = true
+        error = nil
+        let sidAtTap = currentSid
+        var id = streamId
+        if id.isEmpty && !sidAtTap.isEmpty {
+            do {
+                id = try await c.activeStreamId(sid: sidAtTap)
+            } catch {
+                if currentSid == sidAtTap { stopping = false }
+                self.error = "Stop failed: \(error.localizedDescription). Tap Stop to retry."
+                return
+            }
+        }
+        guard currentSid == sidAtTap else { stopping = false; return }
+        if id.isEmpty {
+            // Nothing is running server-side for this chat; just end the local turn.
+            finishStopped()
+            return
+        }
+        let outcome = await c.cancelChat(streamId: id)
+        guard currentSid == sidAtTap else {
+            stopping = false
+            if case .failed(let message) = outcome { error = message }
+            return
+        }
+        switch outcome {
+        case .accepted:
+            // Keep the stream open so the server's terminal `cancel` event settles the
+            // turn; confirmStopped() covers a stream that is not attached.
+            userStopped = true
+            Task { await confirmStopped(id) }
+        case .notActive:
+            finishStopped()
+        case .failed(let message):
+            stopping = false
+            error = message
+        }
+    }
+
+    private func finishStopped() {
         userStopped = true
         streamTask?.cancel()
-        await c.cancelChat(sessionId: currentSid)
+        streamTask = nil
         settleTurn()
+    }
+
+    private func confirmStopped(_ id: String) async {
+        // `stopping` is cleared by settleTurn() (terminal event) and by switching chats,
+        // so it alone says whether this stop is still waiting. The stream may not be
+        // attached (id came from active_stream_id), so don't require streamId == id.
+        for _ in 0..<15 {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard stopping else { return }
+            let active = await client?.streamStatus(id: id) ?? false
+            guard stopping else { return }
+            if !active {
+                finishStopped()
+                return
+            }
+        }
+        guard stopping else { return }
+        stopping = false
+        userStopped = false
+        error = "Stop was accepted but the run is still active. Tap Stop to retry."
     }
 
     private func attachStream(_ id: String, replay: Bool) async {
@@ -516,7 +583,10 @@ final class AppStore: ObservableObject {
             }
             await MainActor.run {
                 if self.userStopped {
-                    self.settleTurn()
+                    // Settle once: the terminal `cancel`/`done` event may already have
+                    // settled this stream (settleTurn clears streamId), and a second
+                    // settle would start a queued turn twice.
+                    if self.streamId == id { self.settleTurn() }
                 } else {
                     Task { await self.reconnectOrRecover(id) }
                 }
@@ -568,6 +638,7 @@ final class AppStore: ObservableObject {
             messages[i].running = false
         }
         busy = false
+        stopping = false
         streamId = ""
         UserDefaults.standard.set("", forKey: "lastStreamId")
         endBackground()
@@ -619,7 +690,8 @@ final class AppStore: ObservableObject {
             } else {
                 messages.append(ChatMessage(id: "t-\(Int(Date().timeIntervalSince1970 * 1000))", role: "tool", content: preview, tool: name, preview: preview, running: !done))
             }
-        } else if ev == "done" || ev.contains("complete") {
+        } else if ev == "done" || ev.contains("complete") || ev == "cancel" {
+            // `cancel` is the server's terminal event after /api/chat/cancel.
             settleTurn()
         } else if ev == "error" {
             error = (obj["error"] as? String) ?? (obj["message"] as? String)

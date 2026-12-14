@@ -179,7 +179,7 @@ private fun WebTopbar(vm: AppVm, onMenu: () -> Unit, onConnect: () -> Unit) {
         Column(Modifier.weight(1f).padding(horizontal = 6.dp)) {
             Text(title, color = Wui.Text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, letterSpacing = (-0.15).sp)
             if (vm.panel.value == Panel.Chat && vm.busy.value) {
-                Text("Hermes is working…", color = Wui.AccentText, fontSize = 11.sp)
+                Text(if (vm.stopping.value) "Stopping…" else "Hermes is working…", color = Wui.AccentText, fontSize = 11.sp)
             }
         }
         if (vm.panel.value == Panel.Chat && vm.busy.value) {

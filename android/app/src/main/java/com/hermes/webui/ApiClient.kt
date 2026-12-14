@@ -567,9 +567,31 @@ class ApiClient(base: String, prefs: Prefs) {
         })
     }
 
-    fun cancelChat(sid: String) {
-        runCatching { postRaw("/api/chat/cancel", """{"session_id":${q(sid)}}""") }
+    /**
+     * Stop a live run. hermes-webui only exposes `GET /api/chat/cancel?stream_id=`
+     * (there is no POST/session_id form), and answers with `{ok, cancelled, stream_id}`
+     * or an error such as 502 `{ok:false, error:"Gateway stop failed"}`.
+     */
+    fun cancelChat(streamId: String): CancelOutcome {
+        val r = req("GET", "/api/chat/cancel?stream_id=${enc(streamId)}")
+        return try {
+            http.newCall(r).execute().use { resp ->
+                val t = resp.body?.string().orEmpty()
+                if (resp.code == 401) throw AuthException()
+                val o = runCatching { json.parseToJsonElement(t).asObjOrNull() }.getOrNull()
+                val cancelled = (o?.get("cancelled") as? JsonPrimitive)?.booleanOrNull
+                val err = o?.str("error", "message").orEmpty().ifBlank { if (resp.isSuccessful) "" else t.take(160) }
+                cancelOutcome(resp.code, cancelled, err)
+            }
+        } catch (e: AuthException) {
+            throw e
+        } catch (e: Exception) {
+            cancelOutcome(0, null, e.message)
+        }
     }
+
+    /** `active_stream_id` for [sid]; throws on network/HTTP failure (unlike [sessionStatus] callers that swallow). */
+    fun activeStreamId(sid: String): String = sessionStatus(sid).first
 
     fun approval(sid: String): Approval? {
         val o = parse("/api/approval/pending?session_id=${enc(sid)}").asObj()
