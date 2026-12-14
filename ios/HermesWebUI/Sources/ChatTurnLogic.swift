@@ -85,3 +85,56 @@ struct SessionBuckets<T> {
 
     func peek(_ key: ChatKey) -> [T] { map[key] ?? [] }
 }
+
+/// One opening of a chat on a connection. Work started under an older token is stale.
+struct ChatToken: Equatable {
+    var gen: Int
+    var key: ChatKey
+}
+
+/// A session load started under `token`; `seq` orders loads so an older one never overwrites a newer one.
+struct LoadTicket: Equatable {
+    var token: ChatToken
+    var seq: Int
+}
+
+/// Guards async chat work against chat switches. Every chat (or connection) change
+/// calls `open`; loads, errors and stream callbacks carry the token they started
+/// with and are dropped when it is no longer current.
+struct ChatGate {
+    private(set) var token = ChatToken(gen: 0, key: ChatKey(connection: "", sid: ""))
+    /// Bumped whenever the chat stream is (re)attached or detached.
+    private(set) var stream = 0
+    private var lastSeq = 0
+    private var appliedSeq = 0
+
+    @discardableResult
+    mutating func open(_ key: ChatKey) -> ChatToken {
+        token = ChatToken(gen: token.gen + 1, key: key)
+        stream += 1
+        return token
+    }
+
+    func isCurrent(_ t: ChatToken) -> Bool { t == token }
+
+    mutating func beginLoad() -> LoadTicket {
+        lastSeq += 1
+        return LoadTicket(token: token, seq: lastSeq)
+    }
+
+    /// True (and recorded) when this load may be applied: same chat still open and no newer load applied.
+    mutating func accept(_ t: LoadTicket) -> Bool {
+        guard t.token == token, t.seq >= appliedSeq else { return false }
+        appliedSeq = t.seq
+        return true
+    }
+
+    mutating func beginStream() -> Int {
+        stream += 1
+        return stream
+    }
+
+    mutating func endStream() { stream += 1 }
+
+    func isStreamCurrent(_ t: ChatToken, _ s: Int) -> Bool { t == token && s == stream }
+}

@@ -95,4 +95,65 @@ class ChatTurnLogicTest {
         stash.put(b, emptyList())
         assertEquals(emptyList<String>(), stash.peek(b))
     }
+
+    // ---- R161: stale opens, errors and stream callbacks are dropped ----
+
+    @Test
+    fun lateLoadOfThePreviousChatIsDropped() {
+        val g = ChatGate()
+        g.open(a)
+        val loadA = g.beginLoad()
+        g.open(b) // user opens B before A's load returns
+        val loadB = g.beginLoad()
+        assertTrue(g.accept(loadB))
+        // A's response arrives late: must not overwrite B (title, messages, stream).
+        assertEquals(false, g.accept(loadA))
+        assertEquals(false, g.isCurrent(loadA.token)) // its error is dropped too
+        assertEquals(b, g.token.key)
+    }
+
+    @Test
+    fun olderLoadOfTheSameChatNeverOverwritesANewerOne() {
+        val g = ChatGate()
+        g.open(a)
+        val first = g.beginLoad()
+        val second = g.beginLoad()
+        assertTrue(g.accept(second))
+        assertEquals(false, g.accept(first))
+        assertTrue(g.accept(g.beginLoad()))
+    }
+
+    @Test
+    fun reopeningAChatInvalidatesWorkFromTheEarlierOpen() {
+        val g = ChatGate()
+        val firstA = g.open(a)
+        g.open(b)
+        g.open(a) // back to A: work started during the first visit is still stale
+        assertEquals(false, g.isCurrent(firstA))
+        assertTrue(g.isCurrent(g.token))
+    }
+
+    @Test
+    fun streamCallbacksOnlyCountForTheLiveAttach() {
+        val g = ChatGate()
+        val t = g.open(a)
+        val s1 = g.beginStream()
+        assertTrue(g.isStreamCurrent(t, s1))
+        val s2 = g.beginStream() // re-attach (replay) replaces the first stream
+        assertEquals(false, g.isStreamCurrent(t, s1))
+        assertTrue(g.isStreamCurrent(t, s2))
+        g.endStream() // detach / stop: its delayed close and reconnect are ignored
+        assertEquals(false, g.isStreamCurrent(t, s2))
+        val s3 = g.beginStream()
+        g.open(b) // switching chats also invalidates the stream
+        assertEquals(false, g.isStreamCurrent(t, s3))
+    }
+
+    @Test
+    fun connectionChangeWithSameSessionIdIsANewOpen() {
+        val g = ChatGate()
+        val t = g.open(a)
+        g.open(ChatKey("http://other:8787", a.sid))
+        assertEquals(false, g.isCurrent(t))
+    }
 }

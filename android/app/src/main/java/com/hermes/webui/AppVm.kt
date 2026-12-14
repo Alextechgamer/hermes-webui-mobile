@@ -146,6 +146,9 @@ class AppVm(app: Application) : AndroidViewModel(app) {
 
     private fun chatKey(forSid: String = sid) = ChatKey(api?.hostRoot.orEmpty(), forSid)
 
+    /** Drops loads, errors and stream callbacks that belong to a chat that is no longer open. */
+    private val gate = ChatGate()
+
     /**
      * Change the open chat. Pending uploads stay with the chat they were uploaded to
      * (they live in that session's workspace). When a session is created for a chat
@@ -165,7 +168,25 @@ class AppVm(app: Application) : AndroidViewModel(app) {
             }
         }
         sid = newSid
+        gate.open(chatKey(newSid))
         if (newSid.isNotBlank()) pendingAttach.addAll(attachStash.take(chatKey(newSid)))
+    }
+
+    /**
+     * Create a session for the id-less open chat and open it. Returns false (and leaves the
+     * open chat alone) if creation failed or another chat was opened in the meantime.
+     */
+    private suspend fun createSessionForBlankChat(c: ApiClient): Boolean {
+        val token = gate.token
+        return try {
+            val created = withContext(Dispatchers.IO) { c.newSession() }
+            if (!gate.isCurrent(token)) return false
+            switchSid(created, created = true)
+            sid.isNotBlank()
+        } catch (e: Exception) {
+            if (gate.isCurrent(token)) error.value = e.message
+            false
+        }
     }
 
     /** Start the next queued turn for the open chat, if it is idle. Other chats' items stay queued. */
@@ -188,6 +209,7 @@ class AppVm(app: Application) : AndroidViewModel(app) {
             pendingAttach.clear()
         }
         api = ApiClient(if (u.contains("://")) u else "http://$u", prefs)
+        gate.open(chatKey())
         if (sid.isNotBlank()) pendingAttach.addAll(attachStash.take(chatKey()))
         viewModelScope.launch { bootstrap() }
     }
@@ -456,6 +478,7 @@ class AppVm(app: Application) : AndroidViewModel(app) {
         reconnect?.cancel()
         es?.cancel()
         es = null
+        gate.endStream()
         streamId = ""
         afterSeq = 0
         afterEventId = ""
@@ -472,16 +495,23 @@ class AppVm(app: Application) : AndroidViewModel(app) {
         live.value = ""
         if (!keepPanel) panel.value = Panel.Chat
         attachSessionStream()
+        // Tag this open: if another chat is opened before the load returns, the late
+        // result (or error) is dropped instead of overwriting the newer chat.
+        val ticket = gate.beginLoad()
         viewModelScope.launch {
             try {
                 val load = withContext(Dispatchers.IO) { c.loadSession(id) }
-                applyLoad(load, id)
-                refreshYolo()
-            } catch (e: Exception) { error.value = e.message }
+                if (applyLoad(load, ticket)) refreshYolo()
+            } catch (e: Exception) {
+                if (gate.isCurrent(ticket.token)) error.value = e.message
+            }
         }
     }
 
-    private fun applyLoad(load: SessionLoad, forSid: String) {
+    /** Applies [load] if [ticket] still matches the open chat and no newer load won; returns whether it did. */
+    private fun applyLoad(load: SessionLoad, ticket: LoadTicket): Boolean {
+        if (!gate.accept(ticket)) return false
+        val forSid = ticket.token.key.sid
         if (load.title.isNotBlank()) title.value = load.title
         if (load.model.isNotBlank() && selectedModel.value.isBlank()) selectedModel.value = load.model
         if (load.model.isNotBlank()) loadReasoning()
@@ -502,32 +532,40 @@ class AppVm(app: Application) : AndroidViewModel(app) {
         todos.clear(); todos.addAll(load.todos)
         val liveId = load.activeStreamId
         if (liveId.isNotBlank()) {
-            if (streamId != liveId || es == null) attachStream(liveId, replay = streamId == liveId && afterSeq > 0)
+            if (streamId != liveId || es == null) attachStream(liveId, replay = streamId == liveId && afterSeq > 0, token = ticket.token)
         } else if (!userStopped && busy.value) {
             settleTurn()
         } else {
             drainQueue()
         }
+        return true
     }
 
     fun loadFullHistory() {
         val c = api ?: return
         if (sid.isBlank()) return
+        val target = sid
+        val ticket = gate.beginLoad()
         viewModelScope.launch {
             try {
-                val target = sid
                 val load = withContext(Dispatchers.IO) { c.loadSession(target, full = true) }
-                applyLoad(load, target)
-            } catch (e: Exception) { error.value = e.message }
+                applyLoad(load, ticket)
+            } catch (e: Exception) {
+                if (gate.isCurrent(ticket.token)) error.value = e.message
+            }
         }
     }
 
     fun newChat() {
         val c = api ?: return
         viewModelScope.launch {
+            val token = gate.token
             try {
                 detachChatStream()
-                switchSid(withContext(Dispatchers.IO) { c.newSession() }, created = true)
+                val created = withContext(Dispatchers.IO) { c.newSession() }
+                // Another chat was opened while the session was being created: stay there.
+                if (!gate.isCurrent(token)) { refreshSessions(); return@launch }
+                switchSid(created, created = true)
                 prefs.lastSid = sid
                 bubbles.clear(); live.value = ""; todos.clear()
                 title.value = "New conversation"
@@ -535,7 +573,9 @@ class AppVm(app: Application) : AndroidViewModel(app) {
                 panel.value = Panel.Chat
                 attachSessionStream()
                 refreshSessions()
-            } catch (e: Exception) { error.value = e.message }
+            } catch (e: Exception) {
+                if (gate.isCurrent(token)) error.value = e.message
+            }
         }
     }
 
@@ -1004,10 +1044,12 @@ class AppVm(app: Application) : AndroidViewModel(app) {
             return
         }
         viewModelScope.launch {
-            if (sid.isBlank()) {
-                try { switchSid(withContext(Dispatchers.IO) { c.newSession() }, created = true) }
-                catch (e: Exception) { error.value = e.message; return@launch }
+            if (sid.isBlank() && !createSessionForBlankChat(c)) {
+                if (error.value == null) error.value = "Message not sent: another chat was opened. Send it again there."
+                return@launch
             }
+            val token = gate.token
+            val target = sid
             busy.value = true
             live.value = ""
             userStopped = false
@@ -1018,18 +1060,23 @@ class AppVm(app: Application) : AndroidViewModel(app) {
             try {
                 val newStream = withContext(Dispatchers.IO) {
                     c.startChat(
-                        sid,
+                        target,
                         text,
                         selectedModel.value.ifBlank { null },
                         attachments,
                         models.firstOrNull { it.id == selectedModel.value }?.provider,
                     )
                 }
-                if (newStream.isNotEmpty()) attachStream(newStream, replay = false) else recoverLive()
+                // The turn runs in its own chat; if another chat is open now, it is
+                // re-attached from active_stream_id when that chat is reopened.
+                if (!gate.isCurrent(token)) return@launch
+                if (newStream.isNotEmpty()) attachStream(newStream, replay = false, token = token) else recoverLive()
             } catch (e: Exception) {
                 error.value = e.message
-                busy.value = false
-                keepAlive(false)
+                if (gate.isCurrent(token)) {
+                    busy.value = false
+                    keepAlive(false)
+                }
             }
         }
     }
@@ -1041,10 +1088,7 @@ class AppVm(app: Application) : AndroidViewModel(app) {
     fun attachUris(ctx: Context, uris: List<Uri>) {
         val c = api ?: return
         viewModelScope.launch {
-            if (sid.isBlank()) {
-                try { switchSid(withContext(Dispatchers.IO) { c.newSession() }, created = true) }
-                catch (e: Exception) { error.value = e.message; return@launch }
-            }
+            if (sid.isBlank() && !createSessionForBlankChat(c)) return@launch
             // Uploads land in this chat's workspace: keep them with this chat even if
             // another chat is opened while they are uploading.
             val key = chatKey()
@@ -1067,46 +1111,56 @@ class AppVm(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun attachStream(id: String, replay: Boolean) {
+    /**
+     * Attach the chat SSE stream [id] for the chat identified by [token]. Every event and
+     * the close callback carry that token plus a per-attach stream number, so callbacks
+     * from a replaced or detached stream (or from a chat that is no longer open) are ignored.
+     */
+    private fun attachStream(id: String, replay: Boolean, token: ChatToken = gate.token) {
         val c = api ?: return
-        if (id.isBlank()) return
+        if (id.isBlank() || !gate.isCurrent(token)) return
         streamId = id
         prefs.lastStreamId = id
         busy.value = true
         keepAlive(true)
         es?.cancel()
+        val s = gate.beginStream()
         es = c.stream(
             streamId = id,
             replay = replay,
             afterSeq = afterSeq,
             afterEventId = afterEventId,
-            onEvent = { ev, data, eid -> onSse(ev, data, eid) },
-            onClosed = { onChatStreamClosed(id) },
+            onEvent = { ev, data, eid -> onSse(ev, data, eid, token, s) },
+            onClosed = { onChatStreamClosed(id, token, s) },
         )
     }
 
-    private fun onChatStreamClosed(closedId: String) {
-        if (userStopped) {
-            // Settle once: the terminal `cancel`/`done` event may already have settled
-            // this stream (settleTurn clears streamId), and a second settle would
-            // start a queued turn twice.
-            viewModelScope.launch(Dispatchers.Main) { if (streamId == closedId) settleTurn() }
-            return
-        }
-        reconnect?.cancel()
-        reconnect = viewModelScope.launch {
-            delay(800)
-            val c = api ?: return@launch
-            val id = streamId.ifBlank { prefs.lastStreamId }
-            if (id.isBlank() || sid.isBlank()) {
-                recoverLive()
+    private fun onChatStreamClosed(closedId: String, token: ChatToken, s: Long) {
+        viewModelScope.launch(Dispatchers.Main) {
+            if (!gate.isStreamCurrent(token, s)) return@launch
+            if (userStopped) {
+                // Settle once: the terminal `cancel`/`done` event may already have settled
+                // this stream (settleTurn clears streamId), and a second settle would
+                // start a queued turn twice.
+                if (streamId == closedId) settleTurn()
                 return@launch
             }
-            val still = withContext(Dispatchers.IO) { runCatching { c.streamStatus(id) }.getOrDefault(false) }
-            if (still) {
-                attachStream(id, replay = true)
-            } else {
-                recoverLive()
+            reconnect?.cancel()
+            reconnect = viewModelScope.launch {
+                delay(800)
+                if (!gate.isStreamCurrent(token, s)) return@launch
+                val c = api ?: return@launch
+                if (sid.isBlank()) {
+                    recoverLive()
+                    return@launch
+                }
+                val still = withContext(Dispatchers.IO) { runCatching { c.streamStatus(closedId) }.getOrDefault(false) }
+                if (!gate.isStreamCurrent(token, s)) return@launch
+                if (still) {
+                    attachStream(closedId, replay = true, token = token)
+                } else {
+                    recoverLive()
+                }
             }
         }
     }
@@ -1123,18 +1177,20 @@ class AppVm(app: Application) : AndroidViewModel(app) {
         stopping.value = true
         error.value = null
         val sidAtTap = sid
+        val tokenAtTap = gate.token
         viewModelScope.launch {
             var id = streamId
             if (id.isBlank() && sidAtTap.isNotBlank()) {
                 id = try {
                     withContext(Dispatchers.IO) { c.activeStreamId(sidAtTap) }
                 } catch (e: Exception) {
-                    if (sid == sidAtTap) stopping.value = false
+                    stopping.value = false
                     error.value = "Stop failed: ${e.message ?: "could not reach the server"}. Tap Stop to retry."
                     return@launch
                 }
             }
-            if (sid != sidAtTap) { stopping.value = false; return@launch }
+            // Chat switched meanwhile: nothing to stop here any more.
+            if (!gate.isCurrent(tokenAtTap)) { stopping.value = false; return@launch }
             if (id.isBlank()) {
                 // Nothing is running server-side for this chat; just end the local turn.
                 finishStopped()
@@ -1145,7 +1201,7 @@ class AppVm(app: Application) : AndroidViewModel(app) {
             } catch (_: AuthException) {
                 CancelOutcome.Failed("Stop failed: sign in again, then tap Stop to retry.")
             }
-            if (sid != sidAtTap) {
+            if (!gate.isCurrent(tokenAtTap)) {
                 stopping.value = false
                 if (outcome is CancelOutcome.Failed) error.value = outcome.message
                 return@launch
@@ -1155,7 +1211,7 @@ class AppVm(app: Application) : AndroidViewModel(app) {
                     // Keep the stream open so the server's terminal `cancel` event settles
                     // the turn; confirmStopped() covers a stream that is not attached.
                     userStopped = true
-                    confirmStopped(id)
+                    confirmStopped(id, tokenAtTap)
                 }
                 is CancelOutcome.NotActive -> finishStopped()
                 is CancelOutcome.Failed -> {
@@ -1171,10 +1227,11 @@ class AppVm(app: Application) : AndroidViewModel(app) {
         reconnect?.cancel()
         es?.cancel()
         es = null
+        gate.endStream()
         settleTurn()
     }
 
-    private fun confirmStopped(id: String) {
+    private fun confirmStopped(id: String, token: ChatToken) {
         val c = api ?: return
         viewModelScope.launch {
             // `stopping` is cleared by settleTurn() (terminal event) and by switching chats,
@@ -1182,15 +1239,15 @@ class AppVm(app: Application) : AndroidViewModel(app) {
             // attached (id came from active_stream_id), so don't require streamId == id.
             repeat(15) {
                 delay(1000)
-                if (!stopping.value) return@launch
+                if (!gate.isCurrent(token) || !stopping.value) return@launch
                 val active = withContext(Dispatchers.IO) { runCatching { c.streamStatus(id) }.getOrDefault(false) }
-                if (!stopping.value) return@launch
+                if (!gate.isCurrent(token) || !stopping.value) return@launch
                 if (!active) {
                     finishStopped()
                     return@launch
                 }
             }
-            if (stopping.value) {
+            if (gate.isCurrent(token) && stopping.value) {
                 stopping.value = false
                 userStopped = false
                 error.value = "Stop was accepted but the run is still active. Tap Stop to retry."
@@ -1556,21 +1613,25 @@ class AppVm(app: Application) : AndroidViewModel(app) {
                 val c = api ?: continue
                 if (panel.value == Panel.Insights) loadConsole()
                 if (!ready.value || sid.isBlank()) continue
+                // Everything below is for this chat; drop it if another chat opens meanwhile.
+                val target = sid
+                val ticket = gate.beginLoad()
                 runCatching {
-                    val a = withContext(Dispatchers.IO) { c.approval(sid) }
-                    val q = withContext(Dispatchers.IO) { c.clarify(sid) }
+                    val a = withContext(Dispatchers.IO) { c.approval(target) }
+                    val q = withContext(Dispatchers.IO) { c.clarify(target) }
+                    if (!gate.isCurrent(ticket.token)) return@runCatching
                     approval.value = a
                     clarify.value = q
                     val (liveId, count) = withContext(Dispatchers.IO) {
-                        runCatching { c.sessionStatus(sid) }.getOrDefault("" to 0)
+                        runCatching { c.sessionStatus(target) }.getOrDefault("" to 0)
                     }
+                    if (!gate.isCurrent(ticket.token)) return@runCatching
                     if (liveId.isNotBlank() && (streamId != liveId || es == null) && !userStopped) {
-                        attachStream(liveId, replay = streamId == liveId)
+                        attachStream(liveId, replay = streamId == liveId, token = ticket.token)
                     }
                     if (count > 0 && count > bubbles.size && !busy.value) {
-                        val target = sid
                         val load = withContext(Dispatchers.IO) { c.loadSession(target) }
-                        applyLoad(load, target)
+                        applyLoad(load, ticket)
                     }
                 }
             }
@@ -1588,16 +1649,20 @@ class AppVm(app: Application) : AndroidViewModel(app) {
         val c = api ?: return
         val id = sid.ifBlank { prefs.lastSid }
         if (id.isBlank()) return
+        val ticket = gate.beginLoad()
         viewModelScope.launch {
             try {
                 val load = withContext(Dispatchers.IO) { c.loadSession(id) }
+                if (!gate.isCurrent(ticket.token)) return@launch
                 if (sid.isBlank()) {
                     switchSid(id)
                     attachSessionStream()
+                    applyLoad(load, gate.beginLoad())
+                } else {
+                    applyLoad(load, ticket)
                 }
-                applyLoad(load, id)
             } catch (e: Exception) {
-                error.value = e.message
+                if (gate.isCurrent(ticket.token)) error.value = e.message
             }
         }
     }
@@ -1608,29 +1673,34 @@ class AppVm(app: Application) : AndroidViewModel(app) {
     private fun attachSessionStream() {
         val c = api ?: return
         if (sid.isBlank()) return
+        // Callbacks only count while this exact source is the live one for the open chat;
+        // a replaced/cancelled source must neither paint nor re-attach.
+        val token = gate.token
         sessionEs?.cancel()
-        sessionEs = c.streamSession(sid, bubbles.size, { ev, data ->
-            sessionStreamBackoff = 1_500L
-            val e = ev.lowercase()
-            val obj = runCatching { Json.parseToJsonElement(data).jsonObject }.getOrNull()
-            when {
-                e == "server_turn_started" -> {
-                    val id = obj?.prim("stream_id", "streamId") ?: ""
-                    if (id.isNotBlank() && !userStopped) {
-                        viewModelScope.launch(Dispatchers.Main) { attachStream(id, replay = streamId == id) }
+        var thisEs: EventSource? = null
+        thisEs = c.streamSession(sid, bubbles.size, { ev, data ->
+            viewModelScope.launch(Dispatchers.Main) {
+                if (sessionEs !== thisEs || !gate.isCurrent(token)) return@launch
+                sessionStreamBackoff = 1_500L
+                val e = ev.lowercase()
+                val obj = runCatching { Json.parseToJsonElement(data).jsonObject }.getOrNull()
+                when {
+                    e == "server_turn_started" -> {
+                        val id = obj?.prim("stream_id", "streamId") ?: ""
+                        if (id.isNotBlank() && !userStopped) attachStream(id, replay = streamId == id, token = token)
                     }
-                }
-                e == "session_updated" || e.contains("complete") -> {
-                    viewModelScope.launch { recoverLive() }
+                    e == "session_updated" || e.contains("complete") -> recoverLive()
                 }
             }
         }, {
-            viewModelScope.launch {
+            viewModelScope.launch(Dispatchers.Main) {
+                if (sessionEs !== thisEs || !gate.isCurrent(token)) return@launch
                 delay(sessionStreamBackoff)
                 sessionStreamBackoff = (sessionStreamBackoff * 2).coerceAtMost(30_000L)
-                if (ready.value && sid.isNotBlank()) attachSessionStream()
+                if (ready.value && sid.isNotBlank() && sessionEs === thisEs && gate.isCurrent(token)) attachSessionStream()
             }
         })
+        sessionEs = thisEs
     }
 
     private fun attachListStream() {
@@ -1669,13 +1739,7 @@ class AppVm(app: Application) : AndroidViewModel(app) {
     suspend fun ensureSid(): Boolean {
         if (sid.isNotBlank()) return true
         val c = api ?: return false
-        return try {
-            switchSid(withContext(Dispatchers.IO) { c.newSession() }, created = true)
-            sid.isNotBlank()
-        } catch (e: Exception) {
-            error.value = e.message
-            false
-        }
+        return createSessionForBlankChat(c)
     }
 
     fun loadFiles(path: String) {
@@ -1934,15 +1998,18 @@ class AppVm(app: Application) : AndroidViewModel(app) {
         // Do not cancel the agent run — leaving the Activity must not fail the turn.
     }
 
-    private fun onSse(ev: String, data: String, eventId: String) {
+    private fun onSse(ev: String, data: String, eventId: String, token: ChatToken, s: Long) {
         val e = ev.lowercase()
-        if (eventId.isNotBlank()) {
-            afterEventId = eventId
-            eventId.toLongOrNull()?.let { afterSeq = maxOf(afterSeq, it) }
-        } else {
-            afterSeq += 1
-        }
         viewModelScope.launch(Dispatchers.Main) {
+            // Late events from a detached/replaced stream or a chat that is no longer
+            // open must not paint into (or move the replay cursor of) the current chat.
+            if (!gate.isStreamCurrent(token, s)) return@launch
+            if (eventId.isNotBlank()) {
+                afterEventId = eventId
+                eventId.toLongOrNull()?.let { afterSeq = maxOf(afterSeq, it) }
+            } else {
+                afterSeq += 1
+            }
             val obj = runCatching { Json.parseToJsonElement(data).jsonObject }.getOrNull()
             when {
                 e == "token" || e == "delta" -> {

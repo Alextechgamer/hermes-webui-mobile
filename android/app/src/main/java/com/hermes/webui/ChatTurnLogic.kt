@@ -88,3 +88,47 @@ class SessionBuckets<T> {
 
     fun peek(key: ChatKey): List<T> = map[key]?.toList() ?: emptyList()
 }
+
+/** One opening of a chat on a connection. Work started under an older token is stale. */
+data class ChatToken(val gen: Long, val key: ChatKey)
+
+/** A session load started under [token]; [seq] orders loads so an older one never overwrites a newer one. */
+data class LoadTicket(val token: ChatToken, val seq: Long)
+
+/**
+ * Guards async chat work against chat switches. Every chat (or connection) change
+ * calls [open]; loads, errors and stream callbacks carry the token they started
+ * with and are dropped when it is no longer current.
+ */
+class ChatGate {
+    var token: ChatToken = ChatToken(0, ChatKey("", ""))
+        private set
+    /** Bumped whenever the chat stream is (re)attached or detached. */
+    var stream: Long = 0
+        private set
+    private var lastSeq = 0L
+    private var appliedSeq = 0L
+
+    fun open(key: ChatKey): ChatToken {
+        token = ChatToken(token.gen + 1, key)
+        stream++
+        return token
+    }
+
+    fun isCurrent(t: ChatToken): Boolean = t == token
+
+    fun beginLoad(): LoadTicket = LoadTicket(token, ++lastSeq)
+
+    /** True (and recorded) when this load may be applied: same chat still open and no newer load applied. */
+    fun accept(t: LoadTicket): Boolean {
+        if (t.token != token || t.seq < appliedSeq) return false
+        appliedSeq = t.seq
+        return true
+    }
+
+    fun beginStream(): Long = ++stream
+
+    fun endStream() { stream++ }
+
+    fun isStreamCurrent(t: ChatToken, s: Long): Boolean = t == token && s == stream
+}
